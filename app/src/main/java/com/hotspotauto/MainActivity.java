@@ -1,13 +1,13 @@
 package com.hotspotauto;
 
 import android.app.Activity;
-import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.PowerManager;
 import android.provider.Settings;
 import android.text.InputType;
 import android.view.View;
@@ -24,7 +24,7 @@ public class MainActivity extends Activity {
 
     private SharedPreferences prefs;
     private EditText idleInput, graceInput, coolInput;
-    private TextView statusView, permView;
+    private TextView statusView, permView, debugView;
     private Button toggleBtn;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -94,25 +94,50 @@ public class MainActivity extends Activity {
         root.addView(perm);
 
         Button batt = new Button(this);
-        batt.setText("2) Disable battery optimisation (recommended)");
+        batt.setText("2) Allow running in background (required)");
         batt.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) {
-                try {
-                    startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                            Uri.parse("package:" + getPackageName())));
-                } catch (Throwable t) {
-                    startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
-                }
-            }
+            @Override public void onClick(View v) { askBattery(); }
         });
         root.addView(batt);
+
+        TextView vivo = new TextView(this);
+        vivo.setText("3) Vivo settings (do once, otherwise Vivo kills the app while you sleep; names vary slightly by version):\n"
+                + "- iManager > App manager > Autostart manager > ON for Hotspot Auto\n"
+                + "- iManager > Battery > Background high power consumption > allow Hotspot Auto\n"
+                + "- Open recent apps and LOCK Hotspot Auto (lock icon / pull the card down) so 'clear all' skips it\n"
+                + "- In Settings > Personal hotspot, set any 'turn off automatically' timer to Never");
+        vivo.setPadding(0, pad / 2, 0, 0);
+        root.addView(vivo);
 
         statusView = new TextView(this);
         statusView.setTextSize(18);
         statusView.setPadding(0, pad, 0, 0);
         root.addView(statusView);
 
+        debugView = new TextView(this);
+        debugView.setTextSize(12);
+        debugView.setPadding(0, pad / 2, 0, 0);
+        root.addView(debugView);
+
         setContentView(sv);
+    }
+
+    private void askBattery() {
+        try {
+            startActivity(new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                    Uri.parse("package:" + getPackageName())));
+        } catch (Throwable t) {
+            startActivity(new Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+        }
+    }
+
+    private boolean batteryOk() {
+        try {
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            return pm.isIgnoringBatteryOptimizations(getPackageName());
+        } catch (Throwable t) {
+            return false;
+        }
     }
 
     private EditText addField(LinearLayout root, String label, String value, boolean decimal) {
@@ -145,7 +170,9 @@ public class MainActivity extends Activity {
         save(false);
         boolean enabled = prefs.getBoolean("enabled", false);
         if (enabled) {
+            // Manual shutdown: the only thing that is allowed to stop monitoring.
             prefs.edit().putBoolean("enabled", false).apply();
+            Watchdog.cancel(this);
             stopService(new Intent(this, MonitorService.class));
         } else {
             if (!Settings.System.canWrite(this)) {
@@ -155,7 +182,9 @@ public class MainActivity extends Activity {
                 return;
             }
             prefs.edit().putBoolean("enabled", true).apply();
+            Watchdog.schedule(this);
             startForegroundService(new Intent(this, MonitorService.class));
+            if (!batteryOk()) askBattery();
         }
         updateUi();
     }
@@ -163,13 +192,22 @@ public class MainActivity extends Activity {
     private void updateUi() {
         boolean enabled = prefs.getBoolean("enabled", false);
         toggleBtn.setText(enabled ? "STOP monitoring" : "START monitoring");
-        permView.setText("Modify system settings: " + (Settings.System.canWrite(this) ? "ALLOWED" : "NOT allowed yet"));
+        permView.setText("Modify system settings: " + (Settings.System.canWrite(this) ? "ALLOWED" : "NOT allowed yet")
+                + "\nBackground running: " + (batteryOk() ? "ALLOWED" : "NOT allowed yet"));
         statusView.setText("Status: " + MonitorService.status);
+        debugView.setText("Detection: " + Hotspot.lastDebug);
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        // If monitoring is switched on but the service was killed, bring it back.
+        if (prefs.getBoolean("enabled", false)) {
+            Watchdog.schedule(this);
+            if (!MonitorService.running) {
+                startForegroundService(new Intent(this, MonitorService.class));
+            }
+        }
         ui.post(refresh);
     }
 

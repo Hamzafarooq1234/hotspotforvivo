@@ -3,6 +3,7 @@ package com.hotspotauto;
 import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
@@ -48,7 +49,12 @@ public class MonitorService extends Service {
             } catch (Throwable t) {
                 status = "Error: " + t.getClass().getSimpleName() + " " + t.getMessage();
             }
-            updateNotification();
+            try {
+                updateNotification();
+                Watchdog.scheduleIn(MonitorService.this, 60000); // push the revive alarm out
+                if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire();
+            } catch (Throwable ignored) {
+            }
             if (running) handler.postDelayed(this, TICK_MS);
         }
     };
@@ -58,11 +64,34 @@ public class MonitorService extends Service {
         super.onCreate();
         NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Hotspot Auto", NotificationManager.IMPORTANCE_LOW));
+
+        final Thread.UncaughtExceptionHandler prev = Thread.getDefaultUncaughtExceptionHandler();
+        Thread.setDefaultUncaughtExceptionHandler(new Thread.UncaughtExceptionHandler() {
+            @Override
+            public void uncaughtException(Thread t, Throwable e) {
+                try {
+                    if (Watchdog.isEnabled(getApplicationContext())) {
+                        Watchdog.scheduleIn(getApplicationContext(), 2000);
+                    }
+                } catch (Throwable ignored) {
+                }
+                if (prev != null) prev.uncaughtException(t, e);
+            }
+        });
     }
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
-        startForeground(NOTIF_ID, buildNotification("Starting..."));
+        startForeground(NOTIF_ID, buildNotification(running ? status : "Starting..."));
+
+        if (!Watchdog.isEnabled(this)) {
+            // User switched it off manually.
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+
+        Watchdog.schedule(this);
+
         if (!running) {
             running = true;
             state = ST_WIFI;
@@ -75,17 +104,34 @@ public class MonitorService extends Service {
             thread.start();
             handler = new Handler(thread.getLooper());
             handler.post(tick);
+        } else if (handler != null) {
+            // Revived by the watchdog: run a check right now.
+            if (wakeLock != null && !wakeLock.isHeld()) wakeLock.acquire();
+            handler.removeCallbacks(tick);
+            handler.post(tick);
         }
         return START_STICKY;
     }
 
     @Override
+    public void onTaskRemoved(Intent rootIntent) {
+        // App swiped away from recents: come straight back unless the user stopped it.
+        if (Watchdog.isEnabled(this)) Watchdog.scheduleIn(this, 1500);
+        super.onTaskRemoved(rootIntent);
+    }
+
+    @Override
     public void onDestroy() {
         running = false;
-        status = "Stopped";
         if (handler != null) handler.removeCallbacksAndMessages(null);
         if (thread != null) thread.quitSafely();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        if (Watchdog.isEnabled(this)) {
+            status = "Restarting...";
+            Watchdog.scheduleIn(this, 2000); // killed by the system, not by the user
+        } else {
+            status = "Stopped";
+        }
         super.onDestroy();
     }
 
@@ -149,22 +195,35 @@ public class MonitorService extends Service {
                     status = "Hotspot was turned off";
                     break;
                 }
-                int clients = Hotspot.countClients();
-                if (clients > 0) {
+                int clients = Hotspot.countClients(this);
+                if (clients != 0) {
+                    // >0 = device(s) connected, -1 = could not read the list: assume connected.
                     lastClientSeen = now;
-                    status = "Hotspot ON - " + clients + " device(s) connected";
-                } else {
-                    long remain = idleMs - (now - lastClientSeen);
-                    if (remain <= 0) {
-                        Hotspot.setEnabled(this, false);
-                        enableWifi();
-                        state = ST_COOLDOWN;
-                        cooldownUntil = now + coolMs;
-                        status = "Hotspot OFF (no device) - trying Wi-Fi";
-                    } else {
-                        status = "Hotspot ON - no device, off in " + (remain / 1000) + "s";
-                    }
+                    status = clients > 0 ? "Hotspot ON - " + clients + " device(s) connected"
+                            : "Hotspot ON - cannot read device list, keeping it on";
+                    break;
                 }
+                long remain = idleMs - (now - lastClientSeen);
+                if (remain > 0) {
+                    status = "Hotspot ON - no device, off in " + (remain / 1000) + "s";
+                    break;
+                }
+                // Timer ran out: re-check 3 more times before switching off.
+                int again = 0;
+                for (int i = 0; i < 3 && again == 0; i++) {
+                    SystemClock.sleep(3000);
+                    again = Hotspot.countClients(this);
+                }
+                if (again != 0) {
+                    lastClientSeen = SystemClock.elapsedRealtime();
+                    status = "Hotspot ON - device found again";
+                    break;
+                }
+                Hotspot.setEnabled(this, false);
+                enableWifi();
+                state = ST_COOLDOWN;
+                cooldownUntil = SystemClock.elapsedRealtime() + coolMs;
+                status = "Hotspot OFF (no device) - trying Wi-Fi";
                 break;
 
             case ST_COOLDOWN:
@@ -199,12 +258,15 @@ public class MonitorService extends Service {
     }
 
     private Notification buildNotification(String text) {
-        Notification.Builder b = new Notification.Builder(this, CHANNEL)
+        PendingIntent open = PendingIntent.getActivity(this, 0,
+                new Intent(this, MainActivity.class), PendingIntent.FLAG_UPDATE_CURRENT);
+        return new Notification.Builder(this, CHANNEL)
                 .setContentTitle("Hotspot Auto")
                 .setContentText(text)
                 .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setOngoing(true);
-        return b.build();
+                .setContentIntent(open)
+                .setOngoing(true)
+                .build();
     }
 
     private void updateNotification() {
